@@ -9,7 +9,7 @@
     "lastExit": 1798092000
    },
    "feed": "Gate.io XAU/USDT perpetual",
-   "checked": "2026-12-30T17:42:23.877Z"
+   "checked": "2026-12-30T22:59:13.086Z"
   },
   "silver": {
    "key": "1798524000|1798567200:-1|none",
@@ -20,18 +20,18 @@
     "lastExit": 1798524000
    },
    "feed": "Gate.io XAG/USDT perpetual",
-   "checked": "2026-12-30T17:42:23.877Z"
+   "checked": "2026-12-30T22:59:13.086Z"
   },
   "btc": {
-   "key": "1797969600|1798286400:-1|none",
+   "key": "1798660800|flat|none",
    "prev": {
-    "trades": 55,
-    "openKey": "1798286400:-1",
+    "trades": 56,
+    "openKey": "flat",
     "pendKey": "none",
-    "lastExit": 1797969600
+    "lastExit": 1798660800
    },
    "feed": "Binance BTCUSDT",
-   "checked": "2026-12-30T17:42:23.877Z"
+   "checked": "2026-12-30T22:59:13.086Z"
   }
  },
  "week": 2973
