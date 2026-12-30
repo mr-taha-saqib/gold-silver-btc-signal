@@ -1,0 +1,35 @@
+name: Signal alerts
+on:
+  schedule:
+    - cron: "*/10 * * * *"     # every 10 minutes (GitHub can delay scheduled runs by a few minutes)
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: signal-alerts
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check gold, silver and Bitcoin and send alerts
+        env:
+          NTFY_TOPIC: gsb-signal-b9c388b9ebbe
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PAGE_URL: https://gold-silver-btc-signal.netlify.app
+        run: node server/notify.mjs
+      - name: Save what was already sent
+        run: |
+          if ! git diff --quiet -- state.json 2>/dev/null || [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "signal-alerts"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "Update alert state" -q
+            git push -q
+          fi

@@ -1,0 +1,231 @@
+//@version=6
+// XAU Trend Signal (4H) - trend-following BUY / SELL indicator for gold, built for the 4-hour chart.
+//
+// RULES (identical to the Python reference and to the live web chart)
+//   Trend filter : BUY signals only above EMA(200), SELL signals only below it.
+//   Triggers     : any of  1) close breaks the highest high / lowest low of the previous 20 bars
+//                          2) MACD(12,26,9) line crosses its signal line
+//                          3) EMA(9) crosses EMA(21)
+//   Entry        : open of the bar AFTER the signal bar has closed (signals never repaint).
+//   Stop         : 3 x ATR(14) from the signal bar's close, then a 3 x ATR trailing stop behind the best price
+//                  since entry. The stop only ever tightens. An opposite signal closes and reverses the trade.
+//
+// HONEST EXPECTATIONS (OANDA spot gold, 1-minute data, 2008 to Dec 2026, 4H candles starting 17:00 New York as on this chart,
+//   spread + slippage of 3 basis points per round trip included):
+//   about 38 % of trades win, the average win is about 2 x the average loss, profit factor about 1.26 (1.45 on 2024-2026,
+//   which the rules had never seen). 4 of 19 years lost and losing streaks of 10+ trades happened.
+//   Most of the edge is the trend filter plus the trailing stop. This is NOT a 100 % accurate tool and it is not financial advice.
+indicator("XAU Trend Signal (4H)", shorttitle = "XAU Trend 4H", overlay = true, max_labels_count = 500)
+
+// ----------------------------- inputs
+string GRP_S = "Signal (tested defaults)"
+int   emaTrendLen = input.int(200, "Trend filter EMA", minval = 1, group = GRP_S)
+int   donLen      = input.int(20, "Breakout lookback (bars)", minval = 1, group = GRP_S)
+int   macdFast    = input.int(12, "MACD fast", minval = 1, group = GRP_S)
+int   macdSlow    = input.int(26, "MACD slow", minval = 1, group = GRP_S)
+int   macdSigLen  = input.int(9, "MACD signal", minval = 1, group = GRP_S)
+int   emaFastLen  = input.int(9, "Fast EMA", minval = 1, group = GRP_S)
+int   emaSlowLen  = input.int(21, "Slow EMA", minval = 1, group = GRP_S)
+int   atrLen      = input.int(14, "ATR length", minval = 1, group = GRP_S)
+float slMult      = input.float(3.0, "Initial stop (x ATR)", minval = 0.1, step = 0.1, group = GRP_S)
+float trailMult   = input.float(3.0, "Trailing stop (x ATR)", minval = 0.1, step = 0.1, group = GRP_S)
+string GRP_D = "Display"
+float costBps     = input.float(3.0, "Round-trip cost used in the stats (basis points of price)", minval = 0.0, step = 0.5, group = GRP_D)
+bool  showTable   = input.bool(true, "Show status and stats table", group = GRP_D)
+bool  showLabels  = input.bool(true, "Show result labels on exits", group = GRP_D)
+bool  showChannel = input.bool(false, "Show 20-bar breakout channel", group = GRP_D)
+
+// signed number text, e.g. +1.25 / -0.40
+fSigned(float x, string fmt) => (x > 0 ? "+" : "") + str.tostring(x, fmt)
+
+// ----------------------------- indicators
+float emaTrend = ta.ema(close, emaTrendLen)
+float ph       = ta.highest(high, donLen)[1]
+float pl       = ta.lowest(low, donLen)[1]
+float macdLine = ta.ema(close, macdFast) - ta.ema(close, macdSlow)
+float sigLine  = ta.ema(macdLine, macdSigLen)
+float emaF     = ta.ema(close, emaFastLen)
+float emaS     = ta.ema(close, emaSlowLen)
+float atrv     = ta.atr(atrLen)
+
+// ----------------------------- signal on the close of each bar
+bool up   = not na(ph) and close > ph
+bool dn   = not na(pl) and close < pl
+bool brkL = up and not up[1]
+bool brkS = dn and not dn[1]
+bool mOk  = not na(sigLine) and not na(sigLine[1])
+bool mAb  = not na(macdLine) and not na(sigLine) and macdLine > sigLine
+bool macL = mAb and not mAb[1] and mOk
+bool macS = not mAb and mAb[1] and mOk
+bool eOk  = not na(emaS) and not na(emaS[1])
+bool eAb  = not na(emaF) and not na(emaS) and emaF > emaS
+bool emxL = eAb and not eAb[1] and eOk
+bool emxS = not eAb and eAb[1] and eOk
+bool tOk  = not na(emaTrend) and not na(atrv)
+bool longSig  = tOk and close > emaTrend and (brkL or macL or emxL)
+bool shortSig = tOk and close < emaTrend and (brkS or macS or emxS)
+int  sig = longSig ? 1 : shortSig ? -1 : 0
+
+// ----------------------------- trade state (persistent)
+var int   pos      = 0
+var float entryPx  = na
+var float sl       = na
+var float ext      = na
+var float risk     = na
+var int   pendDir  = 0
+var float pendSl   = na
+var bool  pendExit = false
+// running statistics of closed trades, net of costBps
+var int   nTrades   = 0
+var int   nWins     = 0
+var float sumR      = 0.0
+var float grossWin  = 0.0
+var float grossLoss = 0.0
+var float peakR     = 0.0
+var float maxDD     = 0.0
+var int   curLose   = 0
+var int   maxLose   = 0
+
+float r1 = na
+float r2 = na
+float exit1Px = na
+float exit2Px = na
+int   evEntry = 0
+
+// 1) an opposite signal on the previous bar closes the trade at this bar's open
+if pos != 0 and pendExit
+    exit1Px := open
+    r1 := (open - entryPx) * pos / risk - entryPx * costBps / 10000.0 / risk
+    pos := 0
+pendExit := false
+
+// 2) a signal on the previous bar is entered at this bar's open
+if pos == 0 and pendDir != 0
+    if (open - pendSl) * pendDir > 0
+        pos := pendDir
+        entryPx := open
+        sl := pendSl
+        risk := math.abs(open - pendSl)
+        ext := open
+        evEntry := pendDir
+pendDir := 0
+
+// 3) stop check inside this bar (the stop in force was fixed at the previous close)
+int   dirInForce = pos
+float slInForce  = pos != 0 ? sl : na
+if pos == 1
+    if open <= sl
+        exit2Px := open
+    else if low <= sl
+        exit2Px := sl
+else if pos == -1
+    if open >= sl
+        exit2Px := open
+    else if high >= sl
+        exit2Px := sl
+if not na(exit2Px)
+    r2 := (exit2Px - entryPx) * pos / risk - entryPx * costBps / 10000.0 / risk
+    pos := 0
+
+// statistics
+for k = 0 to 1
+    float rr = k == 0 ? r1 : r2
+    if not na(rr)
+        nTrades += 1
+        sumR += rr
+        if rr > 0
+            nWins += 1
+            grossWin += rr
+            curLose := 0
+        else
+            grossLoss -= rr
+            curLose += 1
+        maxLose := math.max(maxLose, curLose)
+        peakR := math.max(peakR, sumR)
+        maxDD := math.max(maxDD, peakR - sumR)
+
+// 4) end of bar: tighten the trailing stop, schedule orders for the next open
+if pos != 0
+    ext := pos == 1 ? math.max(ext, high) : math.min(ext, low)
+    if not na(atrv)
+        float nsl = ext - pos * trailMult * atrv
+        if (nsl - sl) * pos > 0
+            sl := nsl
+    if sig == -pos
+        pendExit := true
+        pendDir := sig
+        pendSl := close - sig * slMult * atrv
+else if sig != 0
+    pendDir := sig
+    pendSl := close - sig * slMult * atrv
+
+// ----------------------------- drawing
+color C_UP = color.new(#16a34a, 0)
+color C_DN = color.new(#dc2626, 0)
+plot(emaTrend, "Trend EMA", color = close > emaTrend ? color.new(#16a34a, 30) : color.new(#dc2626, 30), linewidth = 2)
+plot(slInForce, "Trailing stop", color = dirInForce == 1 ? C_UP : C_DN, style = plot.style_linebr, linewidth = 2)
+plot(showChannel ? ph : na, "Breakout high", color = color.new(color.gray, 60), style = plot.style_stepline)
+plot(showChannel ? pl : na, "Breakout low", color = color.new(color.gray, 60), style = plot.style_stepline)
+plotshape(evEntry == 1, "BUY", style = shape.labelup, location = location.belowbar, color = C_UP, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(evEntry == -1, "SELL", style = shape.labeldown, location = location.abovebar, color = C_DN, text = "SELL", textcolor = color.white, size = size.small)
+float exitMark = not na(exit2Px) ? exit2Px : exit1Px
+float exitR    = not na(r2) ? r2 : r1
+plotshape(exitMark, "Exit", style = shape.xcross, location = location.absolute, color = exitR > 0 ? color.new(#0891b2, 0) : color.new(#f59e0b, 0), size = size.tiny)
+bgcolor(pos == 1 ? color.new(#16a34a, 93) : pos == -1 ? color.new(#dc2626, 93) : na, title = "In-trade background")
+if showLabels and not na(exitMark)
+    label.new(bar_index, exitMark, fSigned(exitR, "0.00") + "R", style = label.style_none, textcolor = exitR > 0 ? color.new(#0891b2, 0) : color.new(#f59e0b, 0), size = size.small, yloc = yloc.price)
+
+// values for the Data Window (also used by the automated parity test)
+plot(sig, "Signal (+1 buy, -1 sell)", display = display.data_window)
+plot(pos, "Position (+1 long, -1 short)", display = display.data_window)
+plot(atrv, "ATR", display = display.data_window)
+plot(nTrades, "Closed trades", display = display.data_window)
+plot(sumR, "Total R (net)", display = display.data_window)
+
+// ----------------------------- alerts
+bool newBuy   = pendDir == 1
+bool newSell  = pendDir == -1
+bool stopHit  = not na(exit2Px)
+alertcondition(newBuy, "BUY signal (bar close)", "XAU Trend Signal: BUY confirmed on {{ticker}} {{interval}}. Enter at the next bar open. Close {{close}}.")
+alertcondition(newSell, "SELL signal (bar close)", "XAU Trend Signal: SELL confirmed on {{ticker}} {{interval}}. Enter at the next bar open. Close {{close}}.")
+alertcondition(stopHit, "Trailing stop hit", "XAU Trend Signal: trailing stop hit on {{ticker}} {{interval}} - trade closed.")
+if newBuy and barstate.isconfirmed
+    alert("XAU Trend Signal: BUY confirmed at " + str.tostring(close, format.mintick) + ". Enter at the next bar open, initial stop " + str.tostring(pendSl, format.mintick) + ".", alert.freq_once_per_bar_close)
+if newSell and barstate.isconfirmed
+    alert("XAU Trend Signal: SELL confirmed at " + str.tostring(close, format.mintick) + ". Enter at the next bar open, initial stop " + str.tostring(pendSl, format.mintick) + ".", alert.freq_once_per_bar_close)
+if stopHit
+    alert("XAU Trend Signal: trailing stop hit at " + str.tostring(exit2Px, format.mintick) + " - trade closed (" + fSigned(r2, "0.00") + "R).", alert.freq_once_per_bar)
+
+// ----------------------------- status / stats table
+var table tb = table.new(position.top_right, 2, 12, bgcolor = color.new(#0f172a, 10), border_width = 1, border_color = color.new(color.gray, 70), frame_width = 1, frame_color = color.new(color.gray, 50))
+if barstate.islast and showTable
+    color cTxt = color.new(#e2e8f0, 0)
+    color cDim = color.new(#94a3b8, 0)
+    string stateTxt = pos == 1 ? "LONG - BUY active" : pos == -1 ? "SHORT - SELL active" : pendDir == 1 and barstate.isconfirmed ? "BUY at next bar open" : pendDir == -1 and barstate.isconfirmed ? "SELL at next bar open" : sig == 1 ? "FLAT - BUY forming (needs bar close)" : sig == -1 ? "FLAT - SELL forming (needs bar close)" : "FLAT - no trade"
+    color stateCol = pos == 1 ? C_UP : pos == -1 ? C_DN : color.new(#64748b, 0)
+    float stopNow = barstate.isconfirmed ? sl : slInForce
+    float openR = pos != 0 ? (close - entryPx) * pos / risk : na
+    table.cell(tb, 0, 0, "XAU Trend Signal", text_color = cTxt, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 0, stateTxt, text_color = color.white, bgcolor = stateCol, text_size = size.small)
+    table.cell(tb, 0, 1, "Entry", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 1, pos != 0 ? str.tostring(entryPx, format.mintick) : "-", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 2, "Stop in force", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 2, pos != 0 ? str.tostring(stopNow, format.mintick) : "-", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 3, "Open result", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 3, pos != 0 ? fSigned(openR, "0.00") + " R" : "-", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 4, "Breakout BUY if bar closes above", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 4, str.tostring(math.max(ph, emaTrend), format.mintick), text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 5, "Breakout SELL if bar closes below", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 5, str.tostring(math.min(pl, emaTrend), format.mintick), text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 6, "Trend EMA " + str.tostring(emaTrendLen), text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 6, str.tostring(emaTrend, format.mintick) + (close > emaTrend ? "  (price above: buys only)" : "  (price below: sells only)"), text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 7, "Closed trades on this chart", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 7, str.tostring(nTrades), text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 8, "Winning trades", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 8, nTrades > 0 ? str.tostring(100.0 * nWins / nTrades, "0.0") + " %" : "-", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 9, "Profit factor / avg R", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 9, nTrades > 0 and grossLoss > 0 ? str.tostring(grossWin / grossLoss, "0.00") + " / " + fSigned(sumR / nTrades, "0.000") : "-", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 10, "Total R / max drawdown", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 10, fSigned(sumR, "0.0") + " R / " + str.tostring(maxDD, "0.0") + " R  (worst streak " + str.tostring(maxLose) + ")", text_color = cTxt, text_size = size.small)
+    table.cell(tb, 0, 11, timeframe.period == "240" ? "Net of " + str.tostring(costBps, "0.#") + " bps cost" : "WARNING", text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(tb, 1, 11, timeframe.period == "240" ? "Not 100 % accurate. Not financial advice." : "Tested on the 4H chart only - switch to 4H", text_color = timeframe.period == "240" ? cDim : color.new(#f59e0b, 0), text_size = size.small)

@@ -1,0 +1,169 @@
+//@version=6
+// XAU Trend Signal (4H) - Strategy Tester version.
+// Same rules and the same code block as the "XAU Trend Signal (4H)" indicator; this script only adds orders so that
+// TradingView's own Strategy Tester can replay the rules on your chart's data. Use it on the 4-hour chart.
+// Commission is set to 0.015 % per side (= 3 basis points per round trip), the cost level used in the research.
+// Not 100 % accurate. Not financial advice.
+strategy("XAU Trend Signal (4H) - Strategy Tester", shorttitle = "XAU Trend 4H [tester]", overlay = true, initial_capital = 100000, currency = currency.USD, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.percent, commission_value = 0.015, slippage = 0, pyramiding = 0, process_orders_on_close = false, calc_on_every_tick = false, margin_long = 0, margin_short = 0)
+
+float riskPct = input.float(1.0, "Risk per trade (% of equity)", minval = 0.05, step = 0.05, group = "Strategy tester")
+
+// ----------------------------- inputs
+string GRP_S = "Signal (tested defaults)"
+int   emaTrendLen = input.int(200, "Trend filter EMA", minval = 1, group = GRP_S)
+int   donLen      = input.int(20, "Breakout lookback (bars)", minval = 1, group = GRP_S)
+int   macdFast    = input.int(12, "MACD fast", minval = 1, group = GRP_S)
+int   macdSlow    = input.int(26, "MACD slow", minval = 1, group = GRP_S)
+int   macdSigLen  = input.int(9, "MACD signal", minval = 1, group = GRP_S)
+int   emaFastLen  = input.int(9, "Fast EMA", minval = 1, group = GRP_S)
+int   emaSlowLen  = input.int(21, "Slow EMA", minval = 1, group = GRP_S)
+int   atrLen      = input.int(14, "ATR length", minval = 1, group = GRP_S)
+float slMult      = input.float(3.0, "Initial stop (x ATR)", minval = 0.1, step = 0.1, group = GRP_S)
+float trailMult   = input.float(3.0, "Trailing stop (x ATR)", minval = 0.1, step = 0.1, group = GRP_S)
+float costBps = 0.0   // costs are charged by the Strategy Tester itself (commission below)
+
+// signed number text, e.g. +1.25 / -0.40
+fSigned(float x, string fmt) => (x > 0 ? "+" : "") + str.tostring(x, fmt)
+
+// ----------------------------- indicators
+float emaTrend = ta.ema(close, emaTrendLen)
+float ph       = ta.highest(high, donLen)[1]
+float pl       = ta.lowest(low, donLen)[1]
+float macdLine = ta.ema(close, macdFast) - ta.ema(close, macdSlow)
+float sigLine  = ta.ema(macdLine, macdSigLen)
+float emaF     = ta.ema(close, emaFastLen)
+float emaS     = ta.ema(close, emaSlowLen)
+float atrv     = ta.atr(atrLen)
+
+// ----------------------------- signal on the close of each bar
+bool up   = not na(ph) and close > ph
+bool dn   = not na(pl) and close < pl
+bool brkL = up and not up[1]
+bool brkS = dn and not dn[1]
+bool mOk  = not na(sigLine) and not na(sigLine[1])
+bool mAb  = not na(macdLine) and not na(sigLine) and macdLine > sigLine
+bool macL = mAb and not mAb[1] and mOk
+bool macS = not mAb and mAb[1] and mOk
+bool eOk  = not na(emaS) and not na(emaS[1])
+bool eAb  = not na(emaF) and not na(emaS) and emaF > emaS
+bool emxL = eAb and not eAb[1] and eOk
+bool emxS = not eAb and eAb[1] and eOk
+bool tOk  = not na(emaTrend) and not na(atrv)
+bool longSig  = tOk and close > emaTrend and (brkL or macL or emxL)
+bool shortSig = tOk and close < emaTrend and (brkS or macS or emxS)
+int  sig = longSig ? 1 : shortSig ? -1 : 0
+
+// ----------------------------- trade state (persistent)
+var int   pos      = 0
+var float entryPx  = na
+var float sl       = na
+var float ext      = na
+var float risk     = na
+var int   pendDir  = 0
+var float pendSl   = na
+var bool  pendExit = false
+// running statistics of closed trades, net of costBps
+var int   nTrades   = 0
+var int   nWins     = 0
+var float sumR      = 0.0
+var float grossWin  = 0.0
+var float grossLoss = 0.0
+var float peakR     = 0.0
+var float maxDD     = 0.0
+var int   curLose   = 0
+var int   maxLose   = 0
+
+float r1 = na
+float r2 = na
+float exit1Px = na
+float exit2Px = na
+int   evEntry = 0
+
+// 1) an opposite signal on the previous bar closes the trade at this bar's open
+if pos != 0 and pendExit
+    exit1Px := open
+    r1 := (open - entryPx) * pos / risk - entryPx * costBps / 10000.0 / risk
+    pos := 0
+pendExit := false
+
+// 2) a signal on the previous bar is entered at this bar's open
+if pos == 0 and pendDir != 0
+    if (open - pendSl) * pendDir > 0
+        pos := pendDir
+        entryPx := open
+        sl := pendSl
+        risk := math.abs(open - pendSl)
+        ext := open
+        evEntry := pendDir
+pendDir := 0
+
+// 3) stop check inside this bar (the stop in force was fixed at the previous close)
+int   dirInForce = pos
+float slInForce  = pos != 0 ? sl : na
+if pos == 1
+    if open <= sl
+        exit2Px := open
+    else if low <= sl
+        exit2Px := sl
+else if pos == -1
+    if open >= sl
+        exit2Px := open
+    else if high >= sl
+        exit2Px := sl
+if not na(exit2Px)
+    r2 := (exit2Px - entryPx) * pos / risk - entryPx * costBps / 10000.0 / risk
+    pos := 0
+
+// statistics
+for k = 0 to 1
+    float rr = k == 0 ? r1 : r2
+    if not na(rr)
+        nTrades += 1
+        sumR += rr
+        if rr > 0
+            nWins += 1
+            grossWin += rr
+            curLose := 0
+        else
+            grossLoss -= rr
+            curLose += 1
+        maxLose := math.max(maxLose, curLose)
+        peakR := math.max(peakR, sumR)
+        maxDD := math.max(maxDD, peakR - sumR)
+
+// 4) end of bar: tighten the trailing stop, schedule orders for the next open
+if pos != 0
+    ext := pos == 1 ? math.max(ext, high) : math.min(ext, low)
+    if not na(atrv)
+        float nsl = ext - pos * trailMult * atrv
+        if (nsl - sl) * pos > 0
+            sl := nsl
+    if sig == -pos
+        pendExit := true
+        pendDir := sig
+        pendSl := close - sig * slMult * atrv
+else if sig != 0
+    pendDir := sig
+    pendSl := close - sig * slMult * atrv
+
+// ----------------------------- orders (filled by the Strategy Tester at the next bar's open / at the stop price)
+float stopDist = slMult * atrv
+float qty = na(stopDist) or stopDist <= 0 ? 1.0 : math.max(math.floor(strategy.equity * riskPct / 100.0 / stopDist), 1.0)
+if pendDir == 1
+    strategy.entry("Long", strategy.long, qty = qty)
+    strategy.exit("Long stop", from_entry = "Long", stop = pendSl)
+else if pendDir == -1
+    strategy.entry("Short", strategy.short, qty = qty)
+    strategy.exit("Short stop", from_entry = "Short", stop = pendSl)
+else if pos == 1
+    strategy.exit("Long stop", from_entry = "Long", stop = sl)
+else if pos == -1
+    strategy.exit("Short stop", from_entry = "Short", stop = sl)
+else if strategy.position_size != 0
+    strategy.close_all("sync")
+
+// ----------------------------- drawing
+plot(emaTrend, "Trend EMA", color = close > emaTrend ? color.new(#16a34a, 30) : color.new(#dc2626, 30), linewidth = 2)
+plot(slInForce, "Trailing stop", color = dirInForce == 1 ? color.new(#16a34a, 0) : color.new(#dc2626, 0), style = plot.style_linebr, linewidth = 2)
+plot(sig, "Signal (+1 buy, -1 sell)", display = display.data_window)
+plot(pos, "Position (+1 long, -1 short)", display = display.data_window)
